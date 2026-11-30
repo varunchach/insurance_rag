@@ -1,8 +1,9 @@
 ARG RAG_RUNTIME_IMAGE
 FROM ${RAG_RUNTIME_IMAGE}
+RUN python -c "import langchain_core, langgraph, pydantic"
 COPY src /opt/insurance-rag/src
 COPY frontend /opt/insurance-rag/frontend
 ENV PYTHONPATH=/opt/insurance-rag/src PYTHONUNBUFFERED=1
 WORKDIR /opt/insurance-rag
 EXPOSE 8888
-CMD ["python", "src/console_server.py", "--host", "0.0.0.0", "--port", "8888"]
+CMD ["python", "-m", "insurance_rag", "--host", "0.0.0.0", "--port", "8888"]

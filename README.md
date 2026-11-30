@@ -1,10 +1,16 @@
-# Insurance RAG — ingestion, evidence retrieval, and evaluation
+# Insurance RAG — LangChain + LangGraph
 
-An OpenShift AI pipeline implementation for complex insurance PDFs, with a test console for inspecting answers against their source evidence.
+A modular LangChain/LangGraph application for complex insurance PDFs, with OpenShift AI ingestion pipelines and a console for inspecting answers, source evidence, and graph execution.
 
 The system preserves native text and table structure, creates traceable chunks, embeds qualified content, and compares vector, lexical, and hybrid retrieval. Every answer can be inspected alongside its retrieved evidence and citations.
 
 **Status: evaluation only.** Structural preservation checks do not establish correct product ownership or business answers. The current parser requires a GPU; retrieval and the test console can run on CPU using an existing index. The repository includes UI code, but a Git push does not deploy or expose the UI.
+
+## Application structure
+
+The active application is `src/insurance_rag/`: typed domain models, dependency composition, API transport, ingestion, parsing, chunking, embeddings, storage, LangChain retrieval/generation, LangGraph orchestration, and operational tracing. Root-level scripts preserve the historical evaluation baseline.
+
+See [the application architecture](docs/application-architecture.md) for class responsibilities, actual framework integration, and the graph exported from the compiled code.
 
 ## Start here
 
@@ -31,7 +37,7 @@ flowchart TD
     Embed["Embedding API<br/>Nomic document vectors"]
     Store[("MinIO<br/>Vectors + metadata + manifests")]
     UI["Evidence test console"]
-    Retrieve["Trusted scope filter<br/>Cosine / BM25 / RRF"]
+    Retrieve["LangChain retriever<br/>Trusted scope + cosine / BM25 / RRF"]
     Context["Evidence assembly<br/>Required table context + candidate expansion"]
     LLM["Qwen API<br/>Evidence-only JSON answer"]
     Validate["Answer contract validation<br/>Status + citations + uncertainties"]
@@ -143,7 +149,7 @@ The browser cannot override document scope, model credentials, storage keys, or 
 
 If context assembly exceeds its budget or the model/API fails, the request is displayed as a failure. The console does not substitute a fabricated answer. Schema-valid answers remain **semantically unverified**.
 
-The optional agent path performs bounded hybrid searches and can reformulate the question. The current console does not expose its intermediate tool trace. The 57-case held-out comparison evaluates the single-search path, not the complete agent policy.
+The LangGraph adaptive path can reformulate an unanswered query, search again within the same document scope, and retain evidence for at most two rounds. The console displays operational node traces. This is a new graph behavior; the frozen 57-case results do not qualify its accuracy.
 
 ## Configuration and evaluated defaults
 
@@ -227,10 +233,10 @@ Review the generated specification and deployment bindings before registration. 
 Bind the environment variables listed in the [console guide](docs/test-console.md), including `RAG_CONSOLE_TOKEN`, from approved configuration and Secrets. Then run inside OCP:
 
 ```sh
-PYTHONPATH=src python src/console_server.py --host 0.0.0.0 --port 8888
+PYTHONPATH=src python -m insurance_rag --host 0.0.0.0 --port 8888
 ```
 
-The console uses the existing runtime dependencies; there is no npm build, CDN dependency, or additional frontend package installation. [Dockerfile.console](runtime/Dockerfile.console) can package the code onto an approved digest-pinned runtime image without installing packages.
+The console requires the approved LangChain Core/LangGraph runtime declared in pyproject.toml. These packages were already present in the isolated OCP environment used for testing; no new installation was performed. There is no npm build or CDN dependency. [Dockerfile.console](runtime/Dockerfile.console) can package the code onto an approved digest-pinned runtime image without installing packages.
 
 Only expose it through an approved HTTPS/authentication path. It is a small evaluation server, not a production multi-tenant application. Set `RAG_BASE_PATH` when a reverse proxy retains a URL prefix.
 
@@ -276,27 +282,36 @@ Run inside the approved OCP runtime:
 PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
-The test-console implementation was checked with **98 passing tests** and a live retrieval/generation integration check. These include source binding, preservation contracts, context assembly, filtering, response validation, score aggregation, authentication, request limits, and error redaction.
+The test-console implementation was checked with the package and baseline regression suites and a live retrieval/generation integration check. These include source binding, preservation contracts, context assembly, filtering, response validation, score aggregation, authentication, request limits, and error redaction.
 
 A passing integration request is not an accuracy result. Browser visual testing and a live UI deployment are separate checks and must not be inferred from backend tests.
 
 ## Repository map
 
 ```text
-frontend/                  Browser console: HTML, CSS and JavaScript
-src/document_contract.py   Source identity, input policy and preflight
-src/qualification.py       Parsing, materialization, chunking and qualification
-src/preservation.py        Native recovery, tables, graph and source-span contracts
-src/retrieval.py           Embeddings, filters, search, evidence, answers and agent
-src/retrieval_pipeline.py  Embedding cache and checked index artifacts
-src/console_server.py      Authenticated evaluation API and static UI server
-src/tracking.py            Managed MLflow integration
-src/heldout_*.py           Frozen generation, scoring, comparisons and casebook
-src/audit_predictions.py   Prediction/request integrity audit
-pipelines/                 KFP compilation and runtime bootstrapping
-runtime/                   OCP runtime and console container definitions
-tests/                     Synthetic regression and HTTP/API tests
-docs/                      Detailed methods, contracts and operating guides
+src/insurance_rag/
+  api/             Authenticated HTTP routes and application startup
+  application/     RAGService and dependency factory
+  domain/          Pydantic requests, typed state and errors
+  ingestion/       Source contracts, preflight and ingestion runner
+  parsing/         Docling extraction and evidence preservation
+  chunking/        Text/table chunks and coverage checks
+  embeddings/      MaaS client and vector normalization
+  storage/         Checked index loading
+  retrieval/       Filters, ranking, context and LangChain retriever
+  generation/      LangChain prompt/runnable and answer validation
+  graphs/          LangGraph nodes, edges and bounded refinement
+  observability/   Operational execution traces
+  config.py        Environment settings; secrets excluded from repr
+  __main__.py      python -m insurance_rag
+frontend/          Browser UI and graph/evidence inspector
+configs/           Nonsecret runtime configuration templates
+pipelines/         Existing KFP baseline compilers and bootstrap
+runtime/           Container definitions and framework requirements
+tests/             Baseline, package, graph and HTTP integration tests
+docs/              Architecture, graph export, methods and run guides
+src/*.py           Frozen baseline/evaluation compatibility scripts
+pyproject.toml     Application package and dependency declarations
 ```
 
 ## Current limits and next gates
@@ -305,7 +320,7 @@ docs/                      Detailed methods, contracts and operating guides
 - The existing parser path requires CUDA; a GPU-free parsing replacement has not been qualified.
 - Scanned documents and visual-only content need a qualified OCR/visual path.
 - There is no online upload service, production vector database, multi-tenant authorization layer, or high-availability tracking database in this implementation.
-- The console's agent trace is not yet displayed, and full agent policy accuracy remains unqualified.
+- Operational graph traces are displayed; full adaptive-graph accuracy remains unqualified.
 - Context-budget failures and hosted-model connection failures remain measured limitations.
 - Generic thresholds and source contracts prevent sample-specific shortcuts; they do not establish generalization to unseen client PDFs.
 

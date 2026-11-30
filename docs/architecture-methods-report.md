@@ -1,3 +1,5 @@
+> Historical evaluated baseline. For the active modular LangChain/LangGraph application, see [application architecture](application-architecture.md). Its new graph behavior has separate validation and does not inherit benchmark accuracy.
+
 # Advanced insurance RAG: architecture, implementation methods, and validation
 
 Prepared 30 November 2026. This report describes the implemented system and the evaluated configuration. It is a technical record, not a claim of production readiness. Quantitative evaluation is maintained separately in report.html and comparison-summary.json. RAGAS was still running when this methods report was prepared.

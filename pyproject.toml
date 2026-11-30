@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "insurance-rag"
+version = "0.2.0"
+description = "Evidence-preserving RAG with LangChain retrieval and LangGraph orchestration"
+requires-python = ">=3.12"
+dependencies = [
+  "langchain-core==1.8.4",
+  "langgraph==1.2.24",
+  "pydantic==2.14.4",
+  "numpy>=2.0",
+  "boto3>=1.34",
+  "transformers>=5.0",
+]
+
+[project.optional-dependencies]
+evaluation = ["ragas==0.4.4"]
+ingestion = ["docling==2.151.1", "docling-core==2.108.0", "pdfplumber==0.11.9", "PyMuPDF==1.26.6"]
+
+[project.scripts]
+insurance-rag = "insurance_rag.api.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["insurance_rag*"]
