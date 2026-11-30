@@ -1,81 +1,312 @@
-# Insurance RAG ingestion qualification
+# Insurance RAG — ingestion, evidence retrieval, and evaluation
 
-This project runs document ingestion qualification through RHOAI-managed Kubeflow Pipelines on OpenShift. It includes an evaluation test console and does not index content that fails its structural contracts.
+An OpenShift AI pipeline implementation for complex insurance PDFs, with a test console for inspecting answers against their source evidence.
 
-The pipeline preserves native PDF evidence, parses with Docling's accurate table model and OCR disabled, creates hierarchical and tokenizer-bound hybrid chunks, and scores independent evaluation fixtures. Parser output, cell spans, source references, chunk lineage and a review queue remain in private object storage.
+The system preserves native text and table structure, creates traceable chunks, embeds qualified content, and compares vector, lexical, and hybrid retrieval. Every answer can be inspected alongside its retrieved evidence and citations.
 
-## Execution
+**Status: evaluation only.** Structural preservation checks do not establish correct product ownership or business answers. The current parser requires a GPU; retrieval and the test console can run on CPU using an existing index. The repository includes UI code, but a Git push does not deploy or expose the UI.
 
-Build containers on OpenShift. Keep credentials in OpenShift Secrets. Do not commit PDFs, extracted client text, annotations, model weights, kubeconfigs or tokens.
+## Start here
 
-1. Build the pinned CPU runtime using `runtime/Dockerfile.cpu`, then the CUDA runtime using `runtime/Dockerfile.gpu`. Update the GPU Dockerfile's source image reference for your own registry.
-2. Upload a source PDF and independently maintained evaluation kit to approved S3 storage. Set the source SHA-256, fixture checksums, endpoint and object keys in a private configuration derived from `config.example.json`.
-3. Put `src/qualification.py`, `src/preservation.py`, `src/document_contract.py`, `pipelines/bootstrap.py`, `pipelines/compile_pipeline.py` and the private configuration into a versioned OpenShift ConfigMap. Set `code.sha256` to the SHA-256 of `qualification.py`; set `module.sha256` to a JSON mapping of all three Python module names to their SHA-256 hashes. Make the ConfigMap immutable after validation.
-4. Compile on OCP using the installed KFP SDK:
-   `python pipelines/compile_pipeline.py /path/config.json pipelines/bootstrap.py /path/output`
-5. Register the resulting pipeline specification with the existing RHOAI pipeline server and execute it. The Docling parsing task requests one `nvidia.com/gpu`; text extraction, chunking and scoring use CPUs. The pipeline service account requires read access to its named ConfigMap and storage Secret.
-6. Inspect `scorecard.json`, `qualification-report.md` and `review-queue.json` in the output artifact before considering retrieval.
+- [Architecture and methods report](docs/architecture-methods-report.md)
+- [Interactive test console: configuration and launch](docs/test-console.md)
+- [Preservation contracts](docs/preservation-contracts.md)
+- [Retrieval and answer contracts](docs/retrieval-evaluation.md)
+- [Held-out evaluation protocol](docs/heldout-evaluation-protocol.md)
+- [Managed MLflow tracking](docs/mlflow-tracking.md)
 
-A completed native baseline artifact can be supplied as `native_artifact_uri` to avoid repeating extraction. Omit it to run the native stage in the same DAG. The baseline kit must provide `profile_pdf.py`, `benchmark.py`, `benchmark_config.json` and `gold_annotations.json`; hashes are mandatory and fixtures are never loaded by the parser.
+Client PDFs, extracted text, reference answers, private configuration, model weights, and generated reports stay in approved OCP storage. They are not included in this repository.
 
-## Interpretation
+## Architecture
 
-Successful execution is not production qualification. Table dimensions and normalized row strings do not validate cell-to-header meaning. Page-bound anchor co-location is not retrieval or answer accuracy. Native numeric disagreements and cross-page table candidates require source review. Product scope, dates, exceptions and continuation links remain unverified until independently validated.
+```mermaid
+flowchart TD
+    Upload["PDF in approved object storage<br/>Document ID + source SHA-256"]
+    Gate["Source validation and page profiling"]
+    Review["Review required<br/>OCR or visual path not yet qualified"]
+    Parse["GPU parsing<br/>Docling + accurate TableFormer"]
+    Preserve["Preservation<br/>Native text + ruled tables + provenance"]
+    Chunk["Chunking<br/>Text peers + table row groups + context links"]
+    Check["Structural qualification<br/>Coverage, spans, provenance, token budgets"]
+    Embed["Embedding API<br/>Nomic document vectors"]
+    Store[("MinIO<br/>Vectors + metadata + manifests")]
+    UI["Evidence test console"]
+    Retrieve["Trusted scope filter<br/>Cosine / BM25 / RRF"]
+    Context["Evidence assembly<br/>Required table context + candidate expansion"]
+    LLM["Qwen API<br/>Evidence-only JSON answer"]
+    Validate["Answer contract validation<br/>Status + citations + uncertainties"]
+    Track["Managed MLflow<br/>Runs, metrics, reports and audits"]
 
-The tokenizer is used for qualification only; the retrieval path uses the separately configured embedding API. Model revisions and file hashes are recorded in the runtime model manifest. The built image digest and dependency lock identify the executed environment; a future rebuild must reuse these locks and model revisions to reproduce it.
+    Upload --> Gate
+    Gate -->|Native parse allowed| Parse
+    Gate -->|Unsupported or visual content| Review
+    Parse --> Preserve --> Chunk --> Check
+    Check -->|Contracts pass| Embed --> Store
+    Check -->|Contracts fail| Review
+    UI --> Retrieve
+    Store --> Retrieve
+    Retrieve --> Context --> LLM --> Validate --> UI
+    Check -.-> Track
+    Validate -.-> Track
+```
 
-The sample operator-managed MinIO and MariaDB used during qualification are development infrastructure. Upstream Docling and the custom runtime are not represented as Red Hat-supported parser components.
+**Execution:** ingestion and evaluation run in RHOAI-managed Kubeflow Pipelines. Source artifacts and indexes reside in MinIO. Embedding and chat inference use separately configured HTTPS APIs. Managed MLflow records comparisons and artifacts.
 
-## References
+**Index implementation:** exact in-memory retrieval over checked NumPy vectors and JSON records loaded from object storage. This is not a deployed production vector database. The sample MariaDB used by pipeline infrastructure is not the RAG vector index.
 
-- [RHOAI 3.5 pipelines](https://docs.redhat.com/en/documentation/red_hat_openshift_ai_self-managed/3.5/html/working_with_ai_pipelines/)
-- [Docling offline model artifacts](https://docling-project.github.io/docling/usage/advanced_options/)
-- [Docling hybrid chunking](https://docling-project.github.io/docling/_generated/examples/hybrid_chunking/)
-- [PyTorch CUDA wheels](https://pytorch.org/get-started/previous-versions/)
+## Techniques by stage
 
-The optional GPU comparison is compiled with pipelines/compile_ablation.py using the same arguments. It runs matching on and off consecutively, records GPU utilization every 200 ms, and evaluates both outputs. Larger batches are configurable and must be assessed by elapsed time and quality, not peak utilization alone.
+| Stage | Implemented technique | Purpose and limits |
+|---|---|---|
+| Source admission | Explicit object key, document ID and SHA-256; PDF, size, encryption and page checks | Reject mismatched sources and unsupported inputs |
+| Page profiling | Native-character, image-area and drawing inventory | Route scans and substantial visual content to review |
+| Parsing | Docling native text; accurate TableFormer; cell matching | Recover text/layout and candidate table structure |
+| Preservation | pdfplumber ruling geometry; local native-line recovery | Recover missing values and repair measured structural defects without business-specific rules |
+| Hierarchy | Numbering, parser tree and heading candidates | Retain possible ancestry without declaring verified product ownership |
+| Relationships | Candidate graph for headings, nearby notes and cross-page tables | Expand relevant context; no physical cross-page table merges |
+| Text chunking | Docling hierarchical/hybrid chunkers; peer merging; coverage fallback | Preserve text within a configured proxy-token budget |
+| Table chunking | Row groups, literal cell order/spans, repeated or linked header candidates | Keep source coordinates and mandatory context; fragment oversized rows with source spans |
+| Metadata | Document/version hashes, element references, pages, cell spans and uncertainty flags | Traceability, artifact binding and trusted filtering |
+| Embeddings | Task-prefixed Nomic vectors; float32; L2 normalization; input-aware caching | Searchable representations with validated shape and row alignment |
+| Retrieval | Exact cosine, BM25, reciprocal-rank fusion | Compare semantic and lexical evidence selection |
+| Generation | Evidence-only prompt; typed JSON; supplied chunk citations | Require explicit abstention/ambiguity and reject invalid citations |
+| Agent | Bounded search tool with server-enforced document scope | Permit query reformulation without granting scope control to the LLM |
+| Evaluation | Sealed predictions, deterministic diagnostics, rubric judge and actual RAGAS | Measure different failure modes with explicit missing-score denominators |
+| Tracking | MLflow REST integration and artifact readback | Preserve comparable results and detect logging/storage errors |
 
-## Preservation stage
+## Ingestion flow
 
-Every new or imported parse passes through reconcile before chunking. original-document.json retains the original model output. document.json is the derived representation; the manifest binds both hashes and the repair configuration. A rerun begins from the saved original, so recoveries do not accumulate.
+```mermaid
+flowchart LR
+    Params["Per-run input<br/>source_key<br/>source_sha256<br/>document_id"]
+    Profile["Verify bytes<br/>Profile every page"]
+    Parse["Parse canonical document"]
+    Repair["Preserve original parse<br/>Reconcile native evidence"]
+    Graph["Elements + tables<br/>Candidate context graph"]
+    Chunks["Chunk and record source spans"]
+    Audit["Check coverage and assembly"]
+    Artifacts["Versioned artifacts<br/>Release/review state"]
 
-The stage reconstructs missing ruled tables and accepts a narrower ruled structure only when row counts agree, geometry overlaps, and native text retains the original tokens and numbers. Native lines missing from local parser regions are retained separately with page coordinates. Their table references are candidates; no cell assignment is invented. preservation-audit.json records original table data, recovery reasons, list markers and native snippets.
+    Params --> Profile --> Parse --> Repair --> Graph --> Chunks --> Audit --> Artifacts
+```
 
-Numbered headings and consecutive heading groups retain ancestry. Standalone fallback chunks preserve body elements omitted by the serializer. context-graph.json records heading, nearby-note, preceding-section and cross-page table candidates. Table segments remain separate. Expanded evidence has a configurable token budget and hop limit, and deferred references are explicit. Candidate relationships do not establish product ownership, effective-date precedence or exception applicability.
+### Text, tables, and hierarchy
 
-config.example.json lists the geometric thresholds and expansion limits under preservation. They are general document rules; production code does not read page-specific annotations or expected answers. Supply parsed_artifact_uri to reuse a GPU parse for CPU-only preservation changes.
+- **Paragraphs and lists:** preserve text, list markers, parent references and page provenance. Missing text receives verified source-slice fallback chunks.
+- **Tables:** retain literal cell text, blank/NA/Nil distinctions, row/column offsets, merged-cell spans, geometry, and candidate header roles.
+- **Large tables:** pack rows to the budget, repeat leading context when it fits, and otherwise link separate mandatory context chunks.
+- **Oversized rows:** split into fragments with exact source offsets rather than silently dropping content.
+- **Cross-page content:** link adjacent compatible table segments as candidates. Intervening headings and fresh captions can reject a continuation.
+- **Broken hierarchy:** preserve candidate headings and mark scope unverified. Candidate product names are not trusted retrieval filters.
+- **Images/scans:** hold for review when preflight detects unsupported visual content. OCR and image understanding are not qualified in this path.
 
-The scorecard retains the original numeric disagreement metric and also reports coverage after alphanumeric splitting. This treats split ordinal suffixes consistently while retaining punctuation in the comparison. Numeric multiset coverage cannot prove that a value belongs to the correct cell.
+Each stage validates source identity and artifact hashes. Chunk manifests identify the exact canonical parse that produced them. Recovery starts from the saved original parse, so repeated reconciliation does not accumulate repairs.
+
+### Two separate entry points
+
+| Entry point | Intended use |
+|---|---|
+| `pipelines/compile_ingestion.py` | New document ingestion with mandatory per-run source parameters |
+| `pipelines/compile_pipeline.py` | Reproducible qualification against private benchmark fixtures |
+| `pipelines/compile_ablation.py` | Controlled parser comparison, including cell-matching experiments |
+| `pipelines/compile_retrieval.py` | Evaluation-only embedding/index construction and retrieval probes |
+| `pipelines/compile_answer_evaluation.py` | Answer and bounded-agent contract evaluation |
+
+New ingestion does not load benchmark annotations or inherit a sample document identity. An upload API/event trigger is not implemented: an authorized caller must upload the source, calculate its hash, and submit the required pipeline parameters.
+
+## Question-to-answer flow
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant UI as Test console
+    participant API as Console backend
+    participant Index as Qualified index
+    participant Embed as Embedding API
+    participant Chat as Chat API
+    User->>UI: Question, retrieval mode and top-k
+    UI->>API: Authenticated JSON request
+    API->>API: Validate input and enforce document/version scope
+    API->>Embed: search_query prefix + question
+    Embed-->>API: Normalized query vector
+    API->>Index: Filter, score and rank eligible chunks
+    Index-->>API: Top-k records and scores
+    API->>API: Assemble required context and enforce budget
+    API->>Chat: Evidence-only prompt with chunk IDs
+    Chat-->>API: JSON answer, status, citations and uncertainties
+    API->>API: Validate response and citation membership
+    API-->>UI: Answer + literal evidence + ranking metadata
+    UI-->>User: Inspect answer, cited chunks, uncertainty or failure
+```
+
+The browser cannot override document scope, model credentials, storage keys, or inference endpoints. No reference answers are loaded by the console.
+
+If context assembly exceeds its budget or the model/API fails, the request is displayed as a failure. The console does not substitute a fabricated answer. Schema-valid answers remain **semantically unverified**.
+
+The optional agent path performs bounded hybrid searches and can reformulate the question. The current console does not expose its intermediate tool trace. The 57-case held-out comparison evaluates the single-search path, not the complete agent policy.
+
+## Configuration and evaluated defaults
+
+These describe the evaluated configuration and current console defaults; they are not universal best settings.
+
+| Parameter | Value / behavior |
+|---|---|
+| Parsing | OCR off; table recognition on; ACCURATE mode; cell matching on |
+| Parser execution | CUDA; 4 CPU threads; layout/table batches of 4 |
+| Chunk strategies | Hierarchical baseline; hybrid budgets 256 and 512 |
+| Evaluated index strategy | `hybrid_512` |
+| Chunk-budget tokenizer | Pinned MiniLM qualification tokenizer, not the served LLM tokenizer |
+| Structural expansion | 2 hops; 4,096 proxy tokens per chunk |
+| Evaluated embedding | `nomic-embed-text-v1-5`; observed dimension 768 |
+| Embedding task prefixes | `search_document: ` and `search_query: ` |
+| Embedding batch default | 8 |
+| Embedding input guard | 8,000 UTF-8 bytes; reject rather than truncate |
+| Lexical scoring | BM25, k1=1.2 and b=0.75 |
+| Fusion | RRF constant 60; candidate limit 30 per branch |
+| Held-out answer retrieval | Top-10; diagnostics also at 3 and 5 |
+| Console retrieval | Default top-5; selectable 1–10 |
+| Assembled evidence budget | 12,000 proxy tokens |
+| Evaluated chat model | `qwen38-27b`; temperature 0; maximum 2,048 output tokens |
+| Trusted evaluation filters | Document ID and version |
+| Agent defaults | Hybrid; 2 rounds; the console supplies its selected top-k |
+
+The model aliases do not attest immutable server-side weight revisions. Embedding byte limits and proxy token budgets are not verified production-model token limits.
+
+There is no fixed, benchmark-tuned character-overlap percentage. Repeated table context and bounded structural expansion provide structural overlap.
+
+## Run on OCP
+
+All builds, installs, processing, Git commits and pushes for this project originate on OCP. Obtain approval before new installations or deployments. A workload is not RHOAI-managed merely because it is placed in the project namespace.
+
+### Prerequisites
+
+- An approved RHOAI pipeline environment and service account.
+- Approved object storage and narrowly scoped credential Secrets.
+- Existing compatible CPU/GPU runtime images and local parser/tokenizer artifacts.
+- Authorized embedding and chat endpoints, with separate credentials where required.
+- A managed MLflow instance for experiment tracking.
+
+Do not put tokens in source files, command arguments, example configuration, or Git URLs. Configuration examples are templates; copy them into private OCP storage and fill in environment-specific values.
+
+Some pipeline compiler scripts currently contain the evaluated cluster's image digest, namespace, version name, and Secret names. Review and adapt those deployment bindings before using another cluster. The report helpers use `MLFLOW_TRACKING_URI`. Changing deployment bindings is separate from adding product-specific processing rules.
+
+### Compile ingestion
+
+Inside the approved OCP runtime:
+
+```sh
+python pipelines/compile_ingestion.py \
+  /path/deployment-config.json \
+  pipelines/bootstrap.py \
+  /path/output
+```
+
+Use a private configuration derived from [ingestion.example.json](ingestion.example.json). Register the compiled specification with the RHOAI pipeline server. Supply `source_key`, `source_sha256`, and `document_id` for each run.
+
+For benchmark qualification, use [config.example.json](config.example.json) and the separate entry point:
+
+```sh
+python pipelines/compile_pipeline.py \
+  /path/qualification-config.json \
+  pipelines/bootstrap.py \
+  /path/output
+```
+
+Use immutable versioned source ConfigMaps and the module hashes expected by the bootstrap. Never run arbitrary uploads through a sample-bound benchmark configuration.
+
+### Build the retrieval specification
+
+```sh
+python pipelines/compile_retrieval.py --output-dir /path/retrieval-output
+```
+
+Review the generated specification and deployment bindings before registration. Supply qualified source artifact prefixes, storage settings, authorized model aliases and tracking URI. Omit benchmark fixtures for non-benchmark index construction.
+
+### Start the test console
+
+Bind the environment variables listed in the [console guide](docs/test-console.md), including `RAG_CONSOLE_TOKEN`, from approved configuration and Secrets. Then run inside OCP:
+
+```sh
+PYTHONPATH=src python src/console_server.py --host 0.0.0.0 --port 8888
+```
+
+The console uses the existing runtime dependencies; there is no npm build, CDN dependency, or additional frontend package installation. [Dockerfile.console](runtime/Dockerfile.console) can package the code onto an approved digest-pinned runtime image without installing packages.
+
+Only expose it through an approved HTTPS/authentication path. It is a small evaluation server, not a production multi-tenant application. Set `RAG_BASE_PATH` when a reverse proxy retains a URL prefix.
+
+## Evaluation flow and leakage controls
+
+```mermaid
+flowchart TD
+    Freeze["Freeze source, prompt and configurations"]
+    Questions["Question-only input<br/>ID + question"]
+    Generate["Generate all configuration predictions"]
+    Seal["Save predictions and hashes<br/>Verify complete prediction seal"]
+    Gold["Private references and rubric"]
+    Score["Deterministic metrics<br/>Rubric LLM judge<br/>Actual RAGAS metrics"]
+    Compare["Compare all cases<br/>Failures + missing counts + paired intervals"]
+    Verify["Backtest aggregation<br/>Read back MLflow values and artifact hashes"]
+
+    Freeze --> Questions --> Generate --> Seal --> Score --> Compare --> Verify
+    Gold --> Score
+```
+
+Gold answers, required pages, product tags, decisions and required/forbidden points are not passed to generation or embedded into the index. Scoring begins only after all predictions are sealed.
+
+Metrics include page recall, complete required-page coverage, page MRR, citation-page recall, quoted-anchor coverage, token F1, numeric-token recall, runtime/error rates, rubric correctness, and actual RAGAS faithfulness/context recall/factual correctness. A homemade proxy is never reported under the RAGAS name.
+
+Keep the distinctions explicit:
+
+- Preserved words and correct table dimensions do not prove correct cell-to-header relationships.
+- Retrieved pages do not prove that the answer-bearing row was retrieved or understood.
+- Faithfulness does not establish completeness or business correctness.
+- Numeric-token recall does not validate arithmetic.
+- Using Qwen for both generation and judging introduces correlated bias.
+- Missing judgments remain visible; the all-case strict-pass lower bound treats them as non-passes.
+- Generation-stage latency excludes precomputed retrieval and embedding preparation.
+- New fixes motivated by benchmark results require a fresh untouched validation set.
+
+The architecture report records the completed rubric snapshot. RAGAS completion and evaluator failures must be checked in the current private MLflow artifacts; a README is not a live run-status dashboard.
 
 ## Verification
 
-Run python -m unittest discover -s tests -v inside the approved OCP runtime. Synthetic tests cover hierarchy, merged cells, native recovery, literal NA/Nil/blank values, continuation rejection, note direction, numeric signs and decimals, and tokenizer limits. The document benchmark runs separately with independently maintained private fixtures. Keep source documents, annotations, outputs and scorecards out of this repository.
+Run inside the approved OCP runtime:
 
-## New uploads and the benchmark are separate entry points
+```sh
+PYTHONPATH=src python -m unittest discover -s tests -v
+```
 
-Use pipelines/compile_ingestion.py with a private configuration derived from ingestion.example.json for client uploads. Compile once on OCP:
+The test-console implementation was checked with **98 passing tests** and a live retrieval/generation integration check. These include source binding, preservation contracts, context assembly, filtering, response validation, score aggregation, authentication, request limits, and error redaction.
 
-    python pipelines/compile_ingestion.py /path/deployment-config.json pipelines/bootstrap.py /path/output
+A passing integration request is not an accuracy result. Browser visual testing and a live UI deployment are separate checks and must not be inferred from backend tests.
 
-Each run requires source_key, source_sha256 and document_id. There are no defaults for these parameters. The upload caller must calculate the SHA-256 of the uploaded bytes, provide an object key in the configured bucket, and enforce access to that object. The input ID is metadata, not an authorization mechanism. An upload API or event trigger is not implemented here; it must submit these required run parameters.
+## Repository map
 
-The compiled ingestion DAG contains no saved sample artifact URIs and never reads gold annotations or benchmark scripts. Deployment configuration selects approved storage, images, model paths, resource limits and parsing thresholds. Sample source settings and fixture settings are excluded from the runtime configuration. Run artifacts are separate, and element/chunk IDs include document identity and content/parse hashes.
+```text
+frontend/                  Browser console: HTML, CSS and JavaScript
+src/document_contract.py   Source identity, input policy and preflight
+src/qualification.py       Parsing, materialization, chunking and qualification
+src/preservation.py        Native recovery, tables, graph and source-span contracts
+src/retrieval.py           Embeddings, filters, search, evidence, answers and agent
+src/retrieval_pipeline.py  Embedding cache and checked index artifacts
+src/console_server.py      Authenticated evaluation API and static UI server
+src/tracking.py            Managed MLflow integration
+src/heldout_*.py           Frozen generation, scoring, comparisons and casebook
+src/audit_predictions.py   Prediction/request integrity audit
+pipelines/                 KFP compilation and runtime bootstrapping
+runtime/                   OCP runtime and console container definitions
+tests/                     Synthetic regression and HTTP/API tests
+docs/                      Detailed methods, contracts and operating guides
+```
 
-Before GPU parsing, the source checksum is verified and every page is profiled. Scans and substantial embedded images are held for OCR or visual review using the configured input_policy. This runtime does not yet provide a qualified OCR/image-understanding path. Empty documents are also held for review. In these cases the source-profile artifact records parse_allowed=false and review_reasons, and the GPU branch is skipped. A successful KFP run is not a release decision; consumers must inspect the quality artifact.
+## Current limits and next gates
 
-Every stage verifies the source identity. Imported artifacts with another source checksum or document ID are rejected, as are altered PDFs, canonical parses and checksummed payload files. Chunk manifests identify the exact parse version that produced them.
+- Product scope, header roles and cross-page relationships remain unverified candidates.
+- The existing parser path requires CUDA; a GPU-free parsing replacement has not been qualified.
+- Scanned documents and visual-only content need a qualified OCR/visual path.
+- There is no online upload service, production vector database, multi-tenant authorization layer, or high-availability tracking database in this implementation.
+- The console's agent trace is not yet displayed, and full agent policy accuracy remains unqualified.
+- Context-budget failures and hosted-model connection failures remain measured limitations.
+- Generic thresholds and source contracts prevent sample-specific shortcuts; they do not establish generalization to unseen client PDFs.
 
-The original pipelines/compile_pipeline.py remains a qualification-only entry point. Its fixed source, fixture hashes and optional saved artifacts exist to reproduce a benchmark. Do not use that workflow to handle arbitrary uploads. It now checks source/artifact consistency before reusing inputs.
-
-Thresholds are configurable processing assumptions. Language and numbering heuristics produce unverified structural candidates. They are not client-specific mappings, and they do not establish business scope. Passing synthetic transformations and the original document benchmark does not demonstrate reliability on unseen client PDFs. Review routing remains active until independent document and relationship qualification is complete.
-
-
-See [preservation contracts](docs/preservation-contracts.md) for direct text coverage, table context assembly, and unverified hierarchy handling.
-
-See [retrieval evaluation](docs/retrieval-evaluation.md) for the evaluation-only embedding, hybrid-search and answer contracts.
-
-See [MLflow tracking](docs/mlflow-tracking.md) for managed experiment comparisons and evaluation gates.
-
-## Interactive test console
-
-See [the console guide](docs/test-console.md) for OCP configuration, authentication, testing and deployment constraints. The UI exposes retrieved evidence and citation IDs; it does not certify answer correctness.
+Keep client-specific reports and full casebooks in private OCP artifacts. Use the detailed [methods report](docs/architecture-methods-report.md) to review the implementation and the frozen [evaluation protocol](docs/heldout-evaluation-protocol.md) to interpret its evidence.
